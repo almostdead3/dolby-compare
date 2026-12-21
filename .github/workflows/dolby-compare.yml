@@ -103,7 +103,7 @@ jobs:
               sudo find . \( -type f -o -type l \) \( \
                   -ipath '*dolby*' -o -iname 'dax-*' -o -iname 'libdax*' -o -iname '*dms*' \
                   -o -iname '*dlb*' -o -iname 'libswdap*' -o -iname 'libswvqe*' -o -iname 'libdseffect*' \
-                ) -print0 | sudo xargs -0 -r cp -a --parents -t "$dest"
+                \) -print0 | sudo xargs -0 -r cp -a --parents -t "$dest"
 
               # 2) init rc files that mention dolby/dms
               sudo grep -rIli -E 'dolby|dms' --include='*.rc' . 2>/dev/null \
