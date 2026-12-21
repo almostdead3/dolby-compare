@@ -114,12 +114,15 @@ jobs:
                 | sudo xargs -0 -r cp -a --parents -t "$dest"
 
               # 4) SELinux lines mentioning dolby/dms
-              sudo grep -rIHi -E 'dolby|dms' --include='*_contexts' --include='*.cil' . \
-                > "$dest/selinux_dolby.txt" 2>/dev/null || true
+              # (cp --parents made $dest root-owned, so write through sudo tee)
+              { sudo grep -rIHi -E 'dolby|dms' --include='*_contexts' --include='*.cil' . 2>/dev/null || true; } \
+                | sudo tee "$dest/selinux_dolby.txt" >/dev/null
 
               # 5) Library inventory and init rc inventory of this partition
-              sudo find . -name '*.so' -printf '%f\n' | sort -u > "$dest/all_libs.txt"
-              sudo find . -path '*/etc/init/*.rc' | sort > "$dest/all_rc.txt"
+              { sudo find . -name '*.so' -printf '%f\n' 2>/dev/null || true; } | sort -u \
+                | sudo tee "$dest/all_libs.txt" >/dev/null
+              { sudo find . -path '*/etc/init/*.rc' 2>/dev/null || true; } | sort \
+                | sudo tee "$dest/all_rc.txt" >/dev/null
             )
 
             sudo umount "$mp" 2>/dev/null || true
@@ -127,8 +130,9 @@ jobs:
             rm -f "$f"
           done
 
-          sudo chown -R "$USER" out
-          find out -type f | wc -l
+          sudo chown -R "$(id -u):$(id -g)" out
+          echo "Collected files: $(find out -type f | wc -l)"
+          exit 0
 
       - name: Library dependencies (NEEDED)
         run: |
