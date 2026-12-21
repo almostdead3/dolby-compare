@@ -1,0 +1,286 @@
+# Save as: .github/workflows/dolby-compare.yml
+#
+# Downloads OnePlus 7T Pro (working Dolby) and OnePlus 8 Pro (not working) OTA zips,
+# extracts payload.bin, mounts the partitions, collects ONLY Dolby-related files,
+# then builds a comparison report (init rc, VINTF, audio_effects, props, SELinux,
+# library dependencies).
+#
+# Run it from the Actions tab -> "Dolby compare" -> Run workflow, and paste direct
+# links to the full OTA zips (they must contain payload.bin).
+
+name: Dolby compare (7T Pro vs 8 Pro)
+
+on:
+  workflow_dispatch:
+    inputs:
+      url_7tpro:
+        description: "Direct URL of OnePlus 7T Pro OOS 11 full OTA zip"
+        required: true
+      url_8pro:
+        description: "Direct URL of OnePlus 8 Pro OOS 11 full OTA zip"
+        required: true
+      partitions:
+        description: "Partitions to extract from payload.bin (comma separated)"
+        required: false
+        default: "system,vendor,odm,product,system_ext"
+
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: 7tpro
+            url: ${{ inputs.url_7tpro }}
+          - name: 8pro
+            url: ${{ inputs.url_8pro }}
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 erofs-utils binutils file unzip
+
+      - name: Download ROM (${{ matrix.name }})
+        env:
+          ROM_URL: ${{ matrix.url }}
+        run: |
+          aria2c -x16 -s16 -k1M -o rom.zip "$ROM_URL"
+          ls -lh rom.zip
+
+      - name: Extract payload.bin and partition images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PARTS: ${{ inputs.partitions }}
+        run: |
+          set -euo pipefail
+          unzip -o rom.zip payload.bin || { echo "::error::payload.bin not found in zip (is it a full OTA?)"; exit 1; }
+          rm -f rom.zip
+
+          mkdir -p pdg img
+          gh release download -R ssut/payload-dumper-go -p '*linux_amd64.tar.gz' -D pdg
+          tar -xzf pdg/*.tar.gz -C pdg
+          PDG=$(find pdg -type f -name 'payload-dumper-go' | head -1)
+          chmod +x "$PDG"
+
+          "$PDG" -p "$PARTS" -o img payload.bin || "$PDG" -o img payload.bin
+          rm -f payload.bin
+          find img -name '*.img' -exec ls -lh {} \;
+          df -h /
+
+      - name: Mount partitions and collect Dolby files
+        run: |
+          set -uo pipefail
+          mkdir -p mnt out
+
+          for f in $(find img -name '*.img'); do
+            part=$(basename "$f" .img)
+            mp="$PWD/mnt/$part"
+            dest="$PWD/out/$part"
+            mkdir -p "$mp" "$dest"
+            echo "=== $part ==="
+
+            # ext4 -> loop mount; erofs -> extract with fsck.erofs
+            if ! sudo mount -o loop,ro "$f" "$mp" 2>/dev/null; then
+              echo "loop mount failed, trying erofs extract"
+              if ! sudo fsck.erofs --extract="$mp" "$f" >/dev/null 2>&1; then
+                echo "::warning::could not read $part (skipping)"
+                rm -f "$f"
+                continue
+              fi
+            fi
+
+            (
+              cd "$mp"
+
+              # 1) Anything Dolby by name/path
+              sudo find . \( -type f -o -type l \) \( \
+                  -ipath '*dolby*' -o -iname 'dax-*' -o -iname 'libdax*' -o -iname '*dms*' \
+                  -o -iname '*dlb*' -o -iname 'libswdap*' -o -iname 'libswvqe*' -o -iname 'libdseffect*' \
+                ) -print0 | sudo xargs -0 -r cp -a --parents -t "$dest"
+
+              # 2) init rc files that mention dolby/dms
+              sudo grep -rIli -E 'dolby|dms' --include='*.rc' . 2>/dev/null \
+                | sudo xargs -r cp -a --parents -t "$dest" || true
+
+              # 3) VINTF manifests, audio effects configs, build props
+              sudo find . -type f \( -path '*vintf*' -name '*.xml' -o -iname 'audio_effects*' -o -name '*.prop' \) -print0 \
+                | sudo xargs -0 -r cp -a --parents -t "$dest"
+
+              # 4) SELinux lines mentioning dolby/dms
+              sudo grep -rIHi -E 'dolby|dms' --include='*_contexts' --include='*.cil' . \
+                > "$dest/selinux_dolby.txt" 2>/dev/null || true
+
+              # 5) Library inventory and init rc inventory of this partition
+              sudo find . -name '*.so' -printf '%f\n' | sort -u > "$dest/all_libs.txt"
+              sudo find . -path '*/etc/init/*.rc' | sort > "$dest/all_rc.txt"
+            )
+
+            sudo umount "$mp" 2>/dev/null || true
+            sudo rm -rf "$mp"
+            rm -f "$f"
+          done
+
+          sudo chown -R "$USER" out
+          find out -type f | wc -l
+
+      - name: Library dependencies (NEEDED)
+        run: |
+          set -uo pipefail
+          cd out
+          # which libs each Dolby ELF needs
+          find . -type f \( -name '*.so' -o -path '*/bin/*' \) | while read -r f; do
+            readelf -d "$f" 2>/dev/null \
+              | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' \
+              | sed "s|^|$f |"
+          done > needed_by_file.txt || true
+
+          awk '{print $2}' needed_by_file.txt | sort -u > needed_all.txt
+          cat */all_libs.txt 2>/dev/null | sort -u > all_libs_merged.txt
+
+          # Needed but not present anywhere in this ROM (ignoring bionic/apex libs)
+          comm -23 needed_all.txt all_libs_merged.txt \
+            | grep -v -E '^(libc|libm|libdl|libc\+\+|ld-android)\.so$' \
+            > needed_missing_in_rom.txt || true
+
+          echo "Needed but missing in this ROM:"
+          cat needed_missing_in_rom.txt
+
+      - name: Upload collected files
+        uses: actions/upload-artifact@v4
+        with:
+          name: dolby-${{ matrix.name }}
+          path: out
+          retention-days: 14
+
+  compare:
+    needs: extract
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dolby-*
+          path: artifacts
+
+      - name: Build comparison report
+        run: |
+          set -uo pipefail
+          A=artifacts/dolby-7tpro   # working
+          B=artifacts/dolby-8pro    # not working
+          R=report.md
+
+          sec()  { printf '\n## %s\n\n' "$1"; }
+          open() { printf '\n<details><summary>%s</summary>\n\n```\n' "$1"; }
+          close(){ printf '\n```\n</details>\n'; }
+
+          list_files() { (cd "$1" && find . -type f \
+              ! -name all_libs.txt ! -name all_rc.txt ! -name selinux_dolby.txt \
+              ! -name 'needed_*.txt' ! -name all_libs_merged.txt | sort); }
+          list_files "$A" > a_files.txt
+          list_files "$B" > b_files.txt
+
+          {
+            echo "# Dolby comparison: 7T Pro (works) vs 8 Pro (broken)"
+
+            sec "1. Files only in 8 Pro"
+            open "show"; comm -13 a_files.txt b_files.txt; close
+
+            sec "2. Files only in 7T Pro"
+            open "show"; comm -23 a_files.txt b_files.txt; close
+
+            sec "3. Init rc files (the key difference)"
+            echo "### 7T Pro rc files mentioning dolby/dms"
+            open "show"; (cd "$A"; grep -rIli -E 'dolby|dms' --include='*.rc' . ); close
+            echo "### 8 Pro rc files mentioning dolby/dms"
+            open "show"; (cd "$B"; grep -rIli -E 'dolby|dms' --include='*.rc' . ); close
+
+            for rc in $(cd "$B"; grep -rIli -E 'dolby|dms' --include='*.rc' . ); do
+              base=$(basename "$rc")
+              if [ -f "$A/$rc" ]; then
+                echo "### diff -u (7T Pro -> 8 Pro): $rc"
+                open "show"; diff -u "$A/$rc" "$B/$rc"; close
+              else
+                other=$(cd "$A"; find . -name "$base" | head -1)
+                if [ -n "$other" ]; then
+                  echo "### diff -u (7T Pro $other -> 8 Pro $rc)"
+                  open "show"; diff -u "$A/$other" "$B/$rc"; close
+                else
+                  echo "### $rc has no same-named counterpart in 7T Pro. Full 8 Pro content:"
+                  open "show"; cat "$B/$rc"; close
+                fi
+              fi
+            done
+
+            echo "### Full 7T Pro Dolby rc files (the working reference)"
+            for rc in $(cd "$A"; grep -rIli -E 'dolby|dms' --include='*.rc' . ); do
+              echo "**$rc**"; open "show"; cat "$A/$rc"; close
+            done
+
+            sec "4. VINTF manifest entries mentioning dolby"
+            for side in A B; do
+              dir=${!side}; label=$([ "$side" = A ] && echo "7T Pro" || echo "8 Pro")
+              echo "### $label"
+              for x in $(cd "$dir"; grep -rIli dolby --include='*.xml' . | grep -i vintf); do
+                echo "**$x**"; open "show"; grep -i -B4 -A10 dolby "$dir/$x"; close
+              done
+            done
+
+            sec "5. audio_effects entries mentioning dolby/dax/ds"
+            for side in A B; do
+              dir=${!side}; label=$([ "$side" = A ] && echo "7T Pro" || echo "8 Pro")
+              echo "### $label"
+              for x in $(cd "$dir"; find . -iname 'audio_effects*'); do
+                echo "**$x**"; open "show"; grep -i -E 'dolby|dax|dolbyds|swdap|dseffect|library|effect ' "$dir/$x" | head -80; close
+              done
+            done
+
+            sec "6. Dolby related properties"
+            for side in A B; do
+              dir=${!side}; label=$([ "$side" = A ] && echo "7T Pro" || echo "8 Pro")
+              echo "### $label"
+              open "show"; (cd "$dir"; grep -rIH -i -E 'dolby|dax|dms' --include='*.prop' . ); close
+            done
+
+            sec "7. SELinux lines mentioning dolby/dms"
+            for side in A B; do
+              dir=${!side}; label=$([ "$side" = A ] && echo "7T Pro" || echo "8 Pro")
+              echo "### $label"
+              open "show"; cat "$dir"/*/selinux_dolby.txt 2>/dev/null | cut -c1-300 | head -200; close
+            done
+
+            sec "8. Dependencies"
+            echo "### Libs needed by 8 Pro Dolby files but NOT needed by 7T Pro Dolby files"
+            open "show"; comm -13 "$A/needed_all.txt" "$B/needed_all.txt"; close
+            echo "### Libs the 8 Pro Dolby files need that do not exist anywhere in the 8 Pro ROM"
+            open "show"; cat "$B/needed_missing_in_rom.txt"; close
+            echo "### Libs the 7T Pro Dolby files need that do not exist anywhere in the 7T Pro ROM"
+            open "show"; cat "$A/needed_missing_in_rom.txt"; close
+
+            sec "9. How to check against your Poco F1 vendor"
+            cat <<'EOF'
+          Take `needed_all.txt` from the 8 Pro artifact and compare it with the libs
+          that exist in your ported ROM (vendor + system), e.g.:
+
+              find <your_rom_root> -name '*.so' -printf '%f\n' | sort -u > mine.txt
+              comm -23 dolby-8pro/needed_all.txt mine.txt
+
+          Anything listed is missing on your port. For missing symbols inside a lib
+          that does exist, check logcat for "cannot locate symbol".
+          EOF
+          } > "$R"
+
+          head -c 900000 "$R" >> "$GITHUB_STEP_SUMMARY"
+          wc -c "$R"
+
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: dolby-report
+          path: report.md
+          retention-days: 30
