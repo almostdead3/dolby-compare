@@ -7,6 +7,14 @@
 #
 # Run it from the Actions tab -> "Dolby compare" -> Run workflow, and paste direct
 # links to the full OTA zips (they must contain payload.bin).
+#
+# EXTRA: "files_7tpro" and "files_8pro" let you pick any files you want out of each ROM
+# (device paths, comma separated, wildcards ok), e.g.
+#     /system/bin/init
+#     /system/bin/init,/vendor/etc/audio_effects.xml,/vendor/lib64/soundfx/*dap*
+# They are uploaded as separate artifacts: "requested-7tpro" and "requested-8pro".
+# Paths must start with /system, /vendor, /odm, /product or /system_ext.
+# Symlinks are kept as symlinks (copy the real target path if you need the real file).
 
 name: Dolby compare (7T Pro vs 8 Pro)
 
@@ -23,6 +31,14 @@ on:
         description: "Partitions to extract from payload.bin (comma separated)"
         required: false
         default: "system,vendor,odm,product,system_ext"
+      files_7tpro:
+        description: "7T Pro: files to download (device paths, comma separated, wildcards ok). Example: /system/bin/init,/vendor/etc/audio_effects.xml"
+        required: false
+        default: "/system/bin/init"
+      files_8pro:
+        description: "8 Pro: files to download (device paths, comma separated, wildcards ok). Example: /system/bin/init,/vendor/etc/init/*dolby*"
+        required: false
+        default: "/system/bin/init"
 
 jobs:
   extract:
@@ -33,8 +49,10 @@ jobs:
         include:
           - name: 7tpro
             url: ${{ inputs.url_7tpro }}
+            files: ${{ inputs.files_7tpro }}
           - name: 8pro
             url: ${{ inputs.url_8pro }}
+            files: ${{ inputs.files_8pro }}
 
     steps:
       - name: Free disk space
@@ -58,8 +76,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PARTS: ${{ inputs.partitions }}
+          REQ_FILES: ${{ matrix.files }}
         run: |
           set -euo pipefail
+
+          # add the partitions needed by the requested files
+          IFS=',' read -ra REQ <<< "${REQ_FILES:-}"
+          for p in "${REQ[@]}"; do
+            p=$(echo "$p" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            [ -z "$p" ] && continue
+            rpart=${p#/}; rpart=${rpart%%/*}
+            case "$rpart" in
+              system|vendor|odm|product|system_ext)
+                case ",$PARTS," in *",$rpart,"*) ;; *) PARTS="$PARTS,$rpart" ;; esac ;;
+              *) echo "::warning::'$p' must start with /system, /vendor, /odm, /product or /system_ext (skipped)" ;;
+            esac
+          done
+          echo "Partitions to extract: $PARTS"
           unzip -o rom.zip payload.bin || { echo "::error::payload.bin not found in zip (is it a full OTA?)"; exit 1; }
           rm -f rom.zip
 
@@ -75,9 +108,11 @@ jobs:
           df -h /
 
       - name: Mount partitions and collect Dolby files
+        env:
+          REQ_FILES: ${{ matrix.files }}
         run: |
           set -uo pipefail
-          mkdir -p mnt out
+          mkdir -p mnt out requested
 
           for f in $(find img -name '*.img'); do
             part=$(basename "$f" .img)
@@ -103,6 +138,7 @@ jobs:
               sudo find . \( -type f -o -type l \) \( \
                   -ipath '*dolby*' -o -iname 'dax-*' -o -iname 'libdax*' -o -iname '*dms*' \
                   -o -iname '*dlb*' -o -iname 'libswdap*' -o -iname 'libswvqe*' -o -iname 'libdseffect*' \
+                  -o -iname 'lib?wdap*' -o -iname 'libswgamedap*' -o -iname 'libozo*' \
                 \) -print0 | sudo xargs -0 -r cp -a --parents -t "$dest"
 
               # 2) init rc files that mention dolby/dms
@@ -125,14 +161,61 @@ jobs:
                 | sudo tee "$dest/all_rc.txt" >/dev/null
             )
 
+            # ---- files requested by the user (device paths, wildcards ok) ----
+            IFS=',' read -ra REQ <<< "${REQ_FILES:-}"
+            for p in "${REQ[@]}"; do
+              p=$(echo "$p" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+              [ -z "$p" ] && continue
+              rp=${p#/}
+              rpart=${rp%%/*}
+              [ "$rpart" = "$part" ] || continue
+              rest=${rp#*/}
+              found=0
+              # system.img is usually system-as-root, so also try "system/<path>"
+              for cand in "$rest" "system/$rest"; do
+                [ "$part" != system ] && [ "$cand" != "$rest" ] && continue
+                matches=$(sudo bash -c 'cd "$0" && compgen -G "$1"' "$mp" "$cand" 2>/dev/null || true)
+                [ -z "$matches" ] && continue
+                while read -r m; do
+                  if [ "$cand" = "$rest" ]; then tgt="$PWD/requested/$part"; else tgt="$PWD/requested"; fi
+                  mkdir -p "$tgt"
+                  (cd "$mp" && sudo cp -a --parents "$m" "$tgt/")
+                  echo "requested: $p -> $m"
+                  found=1
+                done <<< "$matches"
+                [ "$found" = 1 ] && break
+              done
+              [ "$found" = 1 ] || echo "::warning::requested file not found: $p"
+            done
+
             sudo umount "$mp" 2>/dev/null || true
             sudo rm -rf "$mp"
             rm -f "$f"
           done
 
-          sudo chown -R "$(id -u):$(id -g)" out
+          sudo chown -R "$(id -u):$(id -g)" out requested
           echo "Collected files: $(find out -type f | wc -l)"
           exit 0
+
+      - name: Summarize requested files
+        env:
+          REQ_FILES: ${{ matrix.files }}
+          ROM_NAME: ${{ matrix.name }}
+        run: |
+          mkdir -p requested
+          cd requested
+          {
+            echo "ROM: $ROM_NAME"
+            echo "Requested: $REQ_FILES"
+            echo
+            find . \( -type f -o -type l \) ! -name INFO.txt | sort | while read -r f; do
+              echo "== $f"
+              ls -l "$f"
+              file "$f" | cut -d: -f2-
+              [ -f "$f" ] && sha256sum "$f"
+            done
+          } > INFO.txt
+          cat INFO.txt
 
       - name: Library dependencies (NEEDED)
         run: |
@@ -156,6 +239,14 @@ jobs:
           echo "Needed but missing in this ROM:"
           cat needed_missing_in_rom.txt
 
+      - name: Upload requested files (${{ matrix.name }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: requested-${{ matrix.name }}
+          path: requested
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Upload collected files
         uses: actions/upload-artifact@v4
         with:
@@ -171,6 +262,12 @@ jobs:
         with:
           pattern: dolby-*
           path: artifacts
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: requested-*
+          path: requested
 
       - name: Build comparison report
         run: |
@@ -197,6 +294,15 @@ jobs:
 
             sec "2. Files only in 7T Pro"
             open "show"; comm -23 a_files.txt b_files.txt; close
+
+            sec "2b. Same path, different content (md5 differs)"
+            open "show"
+            comm -12 a_files.txt b_files.txt | while read -r f; do
+              ma=$(md5sum "$A/$f" 2>/dev/null | cut -d' ' -f1)
+              mb=$(md5sum "$B/$f" 2>/dev/null | cut -d' ' -f1)
+              [ "$ma" != "$mb" ] && echo "$f"
+            done
+            close
 
             sec "3. Init rc files (the key difference)"
             echo "### 7T Pro rc files mentioning dolby/dms"
@@ -265,6 +371,34 @@ jobs:
             open "show"; cat "$B/needed_missing_in_rom.txt"; close
             echo "### Libs the 7T Pro Dolby files need that do not exist anywhere in the 7T Pro ROM"
             open "show"; cat "$A/needed_missing_in_rom.txt"; close
+
+            sec "9a. Requested files"
+            for dev in 7tpro 8pro; do
+              d=requested/requested-$dev
+              echo "### $dev"
+              if [ -d "$d" ]; then
+                open "show"; cat "$d/INFO.txt" 2>/dev/null; close
+                for f in $(cd "$d"; find . -type f -name init); do
+                  echo "init SELinux hints ($dev $f):"
+                  open "show"
+                  strings -n 6 "$d/$f" | grep -iE 'androidboot\.selinux|userdebug_plat_sepolicy|debug_ramdisk|LIBSELINUX_|precompiled_sepolicy'
+                  close
+                done
+              else
+                echo "_nothing requested or found_"
+              fi
+            done
+
+            echo "### Same requested path on both ROMs (sha256, first 16 chars)"
+            open "show"
+            if [ -d requested/requested-7tpro ]; then
+              (cd requested/requested-7tpro && find . -type f ! -name INFO.txt) | sort | while read -r f; do
+                a=$(sha256sum "requested/requested-7tpro/$f" | cut -c1-16)
+                b=$(sha256sum "requested/requested-8pro/$f" 2>/dev/null | cut -c1-16)
+                echo "$f  7tpro=$a  8pro=${b:-missing}"
+              done
+            fi
+            close
 
             sec "9. How to check against your Poco F1 vendor"
             cat <<'EOF'
